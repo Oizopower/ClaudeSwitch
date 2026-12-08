@@ -90,6 +90,23 @@ ClaudeSwitch.exe personal
 On first run two profiles are created for you, **Work** (the default) and **Personal**;
 rename them to whatever you like.
 
+## Opening claude:// links in the right profile
+
+Claude Desktop finishes some flows in the browser and then returns through a `claude://`
+link — signing in, or connecting a connector. Windows hands that link to the default Claude,
+so a connector you connect from another profile ends up in the wrong one.
+
+ClaudeSwitch can catch those links and ask which profile should open them:
+
+1. Click **settings → Handle claude:// links**.
+2. Windows only lets you choose a default app yourself, so the *Default apps* page opens. Set
+   the link type **CLAUDE** to **ClaudeSwitch**.
+
+From then on every `claude://` link shows the picker with the question which account should
+open it. A profile that is already running receives the link in its open window; otherwise
+Claude starts with it. `Esc` drops the link. **Stop handling links** in the settings removes
+the registration, and links go straight to Claude again.
+
 ## Managing profiles
 
 Click **settings** at the bottom right of the window. The profile list has these actions:
@@ -101,6 +118,7 @@ Click **settings** at the bottom right of the window. The profile list has these
 | **Delete** | Removes a non-default profile from the list. The folder itself stays on disk. |
 | **Make default** | Makes the selected profile use your existing Claude login. The previous default gets its own folder instead, and signs in once. |
 | **Add to Start menu** | Creates the Start menu entry and attempts to pin it. |
+| **Handle claude:// links** | Registers ClaudeSwitch for `claude://` links and opens *Default apps* to select it (see above). Shows **Stop handling links** once registered. |
 
 Names must be unique and folders must be absolute paths; the app tells you when they are
 not, instead of saving something broken. Environment variables are supported and stored

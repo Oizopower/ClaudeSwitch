@@ -4,6 +4,8 @@
 // and is managed from the settings dialog; profiles live in the registry under
 // HKCU\Software\ClaudeSwitch\Profiles (a legacy profiles.json is migrated on first run).
 // Without arguments the picker window opens; with a profile name it launches directly.
+// With a claude:// link (when ClaudeSwitch is the handler for those links) the picker asks
+// which profile should open it and hands the link to that profile's Claude.
 // The path to claude.exe changes with every Claude update, so it is resolved on each
 // launch from the AppModel package repository (HKCU).
 //
@@ -78,6 +80,18 @@ class PickerForm : Form
         }
     }
 }
+
+// Starts a packaged (MSIX) app with command-line arguments while keeping its app identity.
+// Only the first method of the interface is declared: it is the only one called.
+[ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IApplicationActivationManager
+{
+    void ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId,
+        [MarshalAs(UnmanagedType.LPWStr)] string arguments, int options, out uint processId);
+}
+
+[ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+class ApplicationActivationManager { }
 
 static class ClaudeSwitch
 {
@@ -262,6 +276,116 @@ static class ClaudeSwitch
             Directory.CreateDirectory(dir);
             Process.Start(exe, "--user-data-dir=\"" + dir + "\"");
         }
+    }
+
+    // ---------- claude:// links ----------
+
+    const string LinkProgId = "ClaudeSwitch.Url";
+    const string CapabilitiesKey = @"Software\ClaudeSwitch\Capabilities";
+    const string RegisteredAppsKey = @"Software\RegisteredApplications";
+
+    // The claude:// link among the arguments, or null. Windows passes it as "%1"; a link
+    // with quotes or whitespace is refused, so it can never break out of the command line
+    // it is passed on.
+    static string FindLink(string[] args)
+    {
+        foreach (string arg in args)
+        {
+            if (!arg.StartsWith("claude:", StringComparison.OrdinalIgnoreCase)) continue;
+            Uri uri;
+            bool valid = Uri.TryCreate(arg, UriKind.Absolute, out uri) &&
+                uri.Scheme == "claude" &&
+                arg.IndexOfAny(new char[] { '"', ' ', '\t', '\r', '\n' }) < 0;
+            if (!valid) throw new Exception("This is not a valid claude:// link:\n" + arg);
+            return arg;
+        }
+        return null;
+    }
+
+    // Hands a claude:// link to the Claude of the given profile. A profile that is already
+    // running receives it in its open window (Electron's single-instance lock is per
+    // profile directory); otherwise Claude starts with it. The arguments match what the
+    // Claude package itself registers for the protocol: -- "%1".
+    static void OpenLink(Profile profile, string url)
+    {
+        string fullName, rootFolder;
+        if (!FindClaudePackage(out fullName, out rootFolder))
+            throw new Exception("Claude Desktop was not found. Is the app still installed?");
+
+        if (string.IsNullOrEmpty(profile.Path))
+        {
+            // Default profile: activate the app identity with the link as its argument, so
+            // the link does not go back through the protocol handler (which is us).
+            int sep = fullName.IndexOf("__", StringComparison.Ordinal);
+            if (sep < 0)
+                throw new Exception("Unexpected package name: " + fullName);
+            string aumid = "Claude_" + fullName.Substring(sep + 2) + "!Claude";
+            IApplicationActivationManager manager = (IApplicationActivationManager)new ApplicationActivationManager();
+            uint pid;
+            manager.ActivateApplication(aumid, "-- \"" + url + "\"", 0, out pid);
+        }
+        else
+        {
+            string exe = System.IO.Path.Combine(rootFolder, System.IO.Path.Combine("app", "claude.exe"));
+            if (!File.Exists(exe))
+                throw new Exception("claude.exe was not found in " + rootFolder);
+            string dir = ExpandPath(profile.Path);
+            Directory.CreateDirectory(dir);
+            Process.Start(exe, "--user-data-dir=\"" + dir + "\" -- \"" + url + "\"");
+        }
+    }
+
+    [DllImport("shell32.dll")]
+    static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+    const int SHCNE_ASSOCCHANGED = 0x08000000;
+
+    static bool IsLinkHandlerRegistered()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey))
+            return key != null && key.GetValue("ClaudeSwitch") != null;
+    }
+
+    // Registers ClaudeSwitch as a handler for claude:// links, next to Claude itself. It does
+    // not take the links over yet: Windows only lets the user pick the default, in Settings.
+    static void RegisterLinkHandler()
+    {
+        string exe = Application.ExecutablePath;
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + LinkProgId))
+        {
+            key.SetValue("", "URL:claude (ClaudeSwitch)");
+            key.SetValue("URL Protocol", "");
+            using (RegistryKey icon = key.CreateSubKey("DefaultIcon"))
+                icon.SetValue("", "\"" + exe + "\",0");
+            using (RegistryKey cmd = key.CreateSubKey(@"shell\open\command"))
+                cmd.SetValue("", "\"" + exe + "\" \"%1\"");
+        }
+        using (RegistryKey caps = Registry.CurrentUser.CreateSubKey(CapabilitiesKey))
+        {
+            caps.SetValue("ApplicationName", "ClaudeSwitch");
+            caps.SetValue("ApplicationDescription", "Opens claude:// links in the Claude profile of your choice");
+            using (RegistryKey urls = caps.CreateSubKey("URLAssociations"))
+                urls.SetValue("claude", LinkProgId);
+        }
+        using (RegistryKey apps = Registry.CurrentUser.CreateSubKey(RegisteredAppsKey))
+            apps.SetValue("ClaudeSwitch", CapabilitiesKey);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // Removes the registration; Windows then hands claude:// links to Claude again.
+    static void UnregisterLinkHandler()
+    {
+        using (RegistryKey apps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey, true))
+            if (apps != null) apps.DeleteValue("ClaudeSwitch", false);
+        Registry.CurrentUser.DeleteSubKeyTree(CapabilitiesKey, false);
+        Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + LinkProgId, false);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // Opens the Default apps page where claude:// can be pointed at ClaudeSwitch.
+    static void OpenDefaultAppsSettings()
+    {
+        try { Process.Start("ms-settings:defaultapps?registeredAppUser=ClaudeSwitch"); }
+        catch { Process.Start("ms-settings:defaultapps"); }
     }
 
     // ---------- Start menu ----------
@@ -555,6 +679,16 @@ static class ClaudeSwitch
         StyleButton(btnStart, ColSlate, ColText, 9f);
         dlg.Controls.Add(btnStart);
 
+        Button btnLinks = new Button();
+        btnLinks.SetBounds(170, 198, 150, 30);
+        StyleButton(btnLinks, ColSlate, ColText, 9f);
+        dlg.Controls.Add(btnLinks);
+        Action updateLinksText = delegate
+        {
+            btnLinks.Text = IsLinkHandlerRegistered() ? "Stop handling links" : "Handle claude:// links";
+        };
+        updateLinksText();
+
         Button btnClose = new Button();
         btnClose.Text = "Close";
         btnClose.SetBounds(332, 198, 100, 30);
@@ -676,6 +810,38 @@ static class ClaudeSwitch
             }
         };
 
+        btnLinks.Click += delegate
+        {
+            try
+            {
+                if (IsLinkHandlerRegistered())
+                {
+                    DialogResult answer = MessageBox.Show(dlg,
+                        "Stop handling claude:// links? They then go straight to the default Claude again.",
+                        "ClaudeSwitch", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (answer != DialogResult.Yes) return;
+                    UnregisterLinkHandler();
+                }
+                else
+                {
+                    RegisterLinkHandler();
+                    MessageBox.Show(dlg,
+                        "ClaudeSwitch can now open claude:// links, such as the sign-in of a connector, " +
+                        "and will ask which profile should get them.\n\n" +
+                        "Windows only lets you choose the default yourself. The Default apps page " +
+                        "will open now: set the link type CLAUDE to ClaudeSwitch.",
+                        "ClaudeSwitch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    OpenDefaultAppsSettings();
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(dlg, ex.Message, "ClaudeSwitch",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            updateLinksText();
+        };
+
         refreshList();
         updateButtons();
         dlg.ShowDialog(owner);
@@ -706,10 +872,12 @@ static class ClaudeSwitch
             key.SetValue("Columns", columns, RegistryValueKind.DWord);
     }
 
-    static Form BuildMainForm(List<Profile> profiles)
+    // With a link, the buttons hand that link to the chosen profile instead of starting it.
+    static Form BuildMainForm(List<Profile> profiles, string link)
     {
         PickerForm form = new PickerForm();
-        form.Text = "ClaudeSwitch";
+        form.Text = (link == null) ? "ClaudeSwitch" : "ClaudeSwitch — open link";
+        form.TopMost = link != null;   // a link arrives from the browser: come to the front
         form.FormBorderStyle = FormBorderStyle.Sizable;
         form.SizeGripStyle = SizeGripStyle.Hide;
         form.MaximizeBox = false;
@@ -725,7 +893,9 @@ static class ClaudeSwitch
         catch { }
 
         Label label = new Label();
-        label.Text = "Which account do you want to start Claude with?";
+        label.Text = (link == null)
+            ? "Which account do you want to start Claude with?"
+            : "Which account should open this Claude link?";
         label.ForeColor = ColText;
         label.Font = new Font("Segoe UI", 10f);
         label.TextAlign = ContentAlignment.MiddleCenter;
@@ -821,7 +991,8 @@ static class ClaudeSwitch
                 {
                     try
                     {
-                        StartProfile(p);
+                        if (link == null) StartProfile(p);
+                        else OpenLink(p, link);
                         form.Close();
                     }
                     catch (Exception ex)
@@ -870,6 +1041,24 @@ static class ClaudeSwitch
         Application.EnableVisualStyles();
         List<Profile> profiles = LoadProfiles();
 
+        // Keep the link registration pointing at this executable if it was moved.
+        try { if (IsLinkHandlerRegistered()) RegisterLinkHandler(); } catch { }
+
+        // A claude:// link from Windows: ask which profile should open it.
+        string link;
+        try { link = FindLink(args); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "ClaudeSwitch", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.Exit(1);
+            return;
+        }
+        if (link != null)
+        {
+            Application.Run(BuildMainForm(profiles, link));
+            return;
+        }
+
         // Hidden: create the Start menu shortcut without a window (exit code 0 = pinned
         // as well, 2 = shortcut only). Same logic as the settings button.
         if (args.Length > 0 && args[0] == "/startmenu")
@@ -912,6 +1101,6 @@ static class ClaudeSwitch
             return;
         }
 
-        Application.Run(BuildMainForm(profiles));
+        Application.Run(BuildMainForm(profiles, null));
     }
 }
