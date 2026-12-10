@@ -120,6 +120,9 @@ Click **settings** at the bottom right of the window. The profile list has these
 | **Add to Start menu** | Creates the Start menu entry and attempts to pin it. |
 | **Handle claude:// links** | Registers ClaudeSwitch for `claude://` links and opens *Default apps* to select it (see above). Shows **Stop handling links** once registered. |
 
+To change the order of the buttons, drag a profile up or down in the list. The default
+profile always stays on top; use **Make default** to change which one that is.
+
 Names must be unique and folders must be absolute paths; the app tells you when they are
 not, instead of saving something broken. Environment variables are supported and stored
 unexpanded, so `%USERPROFILE%\.claude-personal` keeps working on another machine.
