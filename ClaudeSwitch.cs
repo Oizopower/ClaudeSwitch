@@ -4,6 +4,8 @@
 // and is managed from the settings dialog; profiles live in the registry under
 // HKCU\Software\ClaudeSwitch\Profiles (a legacy profiles.json is migrated on first run).
 // Without arguments the picker window opens; with a profile name it launches directly.
+// With a claude:// link (when ClaudeSwitch is the handler for those links) the picker asks
+// which profile should open it and hands the link to that profile's Claude.
 // The path to claude.exe changes with every Claude update, so it is resolved on each
 // launch from the AppModel package repository (HKCU).
 //
@@ -15,6 +17,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -25,6 +28,70 @@ class Profile
     public string Name;
     public string Path;   // empty = the default Claude profile
 }
+
+// The picker window. It can only be resized sideways: the top and bottom borders do not
+// drag, the corners act as the side next to them, and while dragging the size snaps to
+// whatever SnapClientSize returns (whole button columns, height following the rows).
+class PickerForm : Form
+{
+    const int WM_NCHITTEST = 0x0084, WM_SIZING = 0x0214;
+    const int HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14,
+              HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17, HTBORDER = 18;
+    const int WMSZ_LEFT = 1, WMSZ_TOPLEFT = 4, WMSZ_BOTTOMLEFT = 7;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    // Maps a proposed client width to the client size the window should get.
+    public Func<int, Size> SnapClientSize;
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WM_SIZING && SnapClientSize != null)
+        {
+            RECT r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+            Size chrome = Size - ClientSize;
+            Size client = SnapClientSize(r.Right - r.Left - chrome.Width);
+            int width = client.Width + chrome.Width;
+            int edge = m.WParam.ToInt32();
+            if (edge == WMSZ_LEFT || edge == WMSZ_TOPLEFT || edge == WMSZ_BOTTOMLEFT)
+                r.Left = r.Right - width;   // keep the opposite edge where it is
+            else
+                r.Right = r.Left + width;
+            r.Bottom = r.Top + client.Height + chrome.Height;
+            Marshal.StructureToPtr(r, m.LParam, false);
+            m.Result = (IntPtr)1;
+            return;
+        }
+
+        base.WndProc(ref m);
+
+        if (m.Msg == WM_NCHITTEST)
+        {
+            switch (m.Result.ToInt32())
+            {
+                case HTTOP:
+                case HTBOTTOM: m.Result = (IntPtr)HTBORDER; break;
+                case HTTOPLEFT:
+                case HTBOTTOMLEFT: m.Result = (IntPtr)HTLEFT; break;
+                case HTTOPRIGHT:
+                case HTBOTTOMRIGHT: m.Result = (IntPtr)HTRIGHT; break;
+            }
+        }
+    }
+}
+
+// Starts a packaged (MSIX) app with command-line arguments while keeping its app identity.
+// Only the first method of the interface is declared: it is the only one called.
+[ComImport, Guid("2e941141-7f97-4756-ba1d-9decde894a3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IApplicationActivationManager
+{
+    void ActivateApplication([MarshalAs(UnmanagedType.LPWStr)] string appUserModelId,
+        [MarshalAs(UnmanagedType.LPWStr)] string arguments, int options, out uint processId);
+}
+
+[ComImport, Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C")]
+class ApplicationActivationManager { }
 
 static class ClaudeSwitch
 {
@@ -209,6 +276,116 @@ static class ClaudeSwitch
             Directory.CreateDirectory(dir);
             Process.Start(exe, "--user-data-dir=\"" + dir + "\"");
         }
+    }
+
+    // ---------- claude:// links ----------
+
+    const string LinkProgId = "ClaudeSwitch.Url";
+    const string CapabilitiesKey = @"Software\ClaudeSwitch\Capabilities";
+    const string RegisteredAppsKey = @"Software\RegisteredApplications";
+
+    // The claude:// link among the arguments, or null. Windows passes it as "%1"; a link
+    // with quotes or whitespace is refused, so it can never break out of the command line
+    // it is passed on.
+    static string FindLink(string[] args)
+    {
+        foreach (string arg in args)
+        {
+            if (!arg.StartsWith("claude:", StringComparison.OrdinalIgnoreCase)) continue;
+            Uri uri;
+            bool valid = Uri.TryCreate(arg, UriKind.Absolute, out uri) &&
+                uri.Scheme == "claude" &&
+                arg.IndexOfAny(new char[] { '"', ' ', '\t', '\r', '\n' }) < 0;
+            if (!valid) throw new Exception("This is not a valid claude:// link:\n" + arg);
+            return arg;
+        }
+        return null;
+    }
+
+    // Hands a claude:// link to the Claude of the given profile. A profile that is already
+    // running receives it in its open window (Electron's single-instance lock is per
+    // profile directory); otherwise Claude starts with it. The arguments match what the
+    // Claude package itself registers for the protocol: -- "%1".
+    static void OpenLink(Profile profile, string url)
+    {
+        string fullName, rootFolder;
+        if (!FindClaudePackage(out fullName, out rootFolder))
+            throw new Exception("Claude Desktop was not found. Is the app still installed?");
+
+        if (string.IsNullOrEmpty(profile.Path))
+        {
+            // Default profile: activate the app identity with the link as its argument, so
+            // the link does not go back through the protocol handler (which is us).
+            int sep = fullName.IndexOf("__", StringComparison.Ordinal);
+            if (sep < 0)
+                throw new Exception("Unexpected package name: " + fullName);
+            string aumid = "Claude_" + fullName.Substring(sep + 2) + "!Claude";
+            IApplicationActivationManager manager = (IApplicationActivationManager)new ApplicationActivationManager();
+            uint pid;
+            manager.ActivateApplication(aumid, "-- \"" + url + "\"", 0, out pid);
+        }
+        else
+        {
+            string exe = System.IO.Path.Combine(rootFolder, System.IO.Path.Combine("app", "claude.exe"));
+            if (!File.Exists(exe))
+                throw new Exception("claude.exe was not found in " + rootFolder);
+            string dir = ExpandPath(profile.Path);
+            Directory.CreateDirectory(dir);
+            Process.Start(exe, "--user-data-dir=\"" + dir + "\" -- \"" + url + "\"");
+        }
+    }
+
+    [DllImport("shell32.dll")]
+    static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+    const int SHCNE_ASSOCCHANGED = 0x08000000;
+
+    static bool IsLinkHandlerRegistered()
+    {
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey))
+            return key != null && key.GetValue("ClaudeSwitch") != null;
+    }
+
+    // Registers ClaudeSwitch as a handler for claude:// links, next to Claude itself. It does
+    // not take the links over yet: Windows only lets the user pick the default, in Settings.
+    static void RegisterLinkHandler()
+    {
+        string exe = Application.ExecutablePath;
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\" + LinkProgId))
+        {
+            key.SetValue("", "URL:claude (ClaudeSwitch)");
+            key.SetValue("URL Protocol", "");
+            using (RegistryKey icon = key.CreateSubKey("DefaultIcon"))
+                icon.SetValue("", "\"" + exe + "\",0");
+            using (RegistryKey cmd = key.CreateSubKey(@"shell\open\command"))
+                cmd.SetValue("", "\"" + exe + "\" \"%1\"");
+        }
+        using (RegistryKey caps = Registry.CurrentUser.CreateSubKey(CapabilitiesKey))
+        {
+            caps.SetValue("ApplicationName", "ClaudeSwitch");
+            caps.SetValue("ApplicationDescription", "Opens claude:// links in the Claude profile of your choice");
+            using (RegistryKey urls = caps.CreateSubKey("URLAssociations"))
+                urls.SetValue("claude", LinkProgId);
+        }
+        using (RegistryKey apps = Registry.CurrentUser.CreateSubKey(RegisteredAppsKey))
+            apps.SetValue("ClaudeSwitch", CapabilitiesKey);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // Removes the registration; Windows then hands claude:// links to Claude again.
+    static void UnregisterLinkHandler()
+    {
+        using (RegistryKey apps = Registry.CurrentUser.OpenSubKey(RegisteredAppsKey, true))
+            if (apps != null) apps.DeleteValue("ClaudeSwitch", false);
+        Registry.CurrentUser.DeleteSubKeyTree(CapabilitiesKey, false);
+        Registry.CurrentUser.DeleteSubKeyTree(@"Software\Classes\" + LinkProgId, false);
+        SHChangeNotify(SHCNE_ASSOCCHANGED, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    // Opens the Default apps page where claude:// can be pointed at ClaudeSwitch.
+    static void OpenDefaultAppsSettings()
+    {
+        try { Process.Start("ms-settings:defaultapps?registeredAppUser=ClaudeSwitch"); }
+        catch { Process.Start("ms-settings:defaultapps"); }
     }
 
     // ---------- Start menu ----------
@@ -459,7 +636,7 @@ static class ClaudeSwitch
         dlg.ShowInTaskbar = false;
         try { dlg.Icon = owner.Icon; } catch { }
 
-        Label head = MakeLabel("The top profile uses your existing Claude login.", 12, 10, 420);
+        Label head = MakeLabel("The top profile uses your existing Claude login. Drag the others to reorder.", 12, 10, 420);
         head.ForeColor = ColDim;
         dlg.Controls.Add(head);
 
@@ -501,6 +678,16 @@ static class ClaudeSwitch
         btnStart.SetBounds(12, 198, 150, 30);
         StyleButton(btnStart, ColSlate, ColText, 9f);
         dlg.Controls.Add(btnStart);
+
+        Button btnLinks = new Button();
+        btnLinks.SetBounds(170, 198, 150, 30);
+        StyleButton(btnLinks, ColSlate, ColText, 9f);
+        dlg.Controls.Add(btnLinks);
+        Action updateLinksText = delegate
+        {
+            btnLinks.Text = IsLinkHandlerRegistered() ? "Stop handling links" : "Handle claude:// links";
+        };
+        updateLinksText();
 
         Button btnClose = new Button();
         btnClose.Text = "Close";
@@ -581,6 +768,44 @@ static class ClaudeSwitch
         btnEdit.Click += delegate { editSelected(); };
         lb.DoubleClick += delegate { editSelected(); };
 
+        // Drag to reorder. The default profile stays on top (Make default changes it), so
+        // only rows 1..n move, and only among themselves. The row follows the mouse while
+        // dragging; the new order is saved once the button is released.
+        int dragIndex = -1;
+        bool dragMoved = false;
+        lb.MouseDown += delegate(object s, MouseEventArgs e)
+        {
+            int i = lb.IndexFromPoint(e.Location);
+            dragIndex = (e.Button == MouseButtons.Left && e.Clicks == 1 && i > 0) ? i : -1;
+            dragMoved = false;
+        };
+        lb.MouseMove += delegate(object s, MouseEventArgs e)
+        {
+            if (dragIndex < 0 || (e.Button & MouseButtons.Left) == 0) return;
+            int row = lb.TopIndex + (int)Math.Floor(e.Y / (double)lb.ItemHeight);
+            int target = Math.Max(1, Math.Min(profiles.Count - 1, row));
+            if (target == dragIndex) return;
+            Profile moving = profiles[dragIndex];
+            profiles.RemoveAt(dragIndex);
+            profiles.Insert(target, moving);
+            object item = lb.Items[dragIndex];
+            lb.Items.RemoveAt(dragIndex);
+            lb.Items.Insert(target, item);
+            lb.SelectedIndex = target;
+            dragIndex = target;
+            dragMoved = true;
+            lb.Cursor = Cursors.SizeNS;
+        };
+        EventHandler endDrag = delegate
+        {
+            if (dragMoved) SaveProfiles(profiles);
+            dragIndex = -1;
+            dragMoved = false;
+            lb.Cursor = Cursors.Default;
+        };
+        lb.MouseUp += delegate { endDrag(null, EventArgs.Empty); };
+        lb.MouseCaptureChanged += endDrag;
+
         btnDel.Click += delegate
         {
             int i = lb.SelectedIndex;
@@ -623,6 +848,38 @@ static class ClaudeSwitch
             }
         };
 
+        btnLinks.Click += delegate
+        {
+            try
+            {
+                if (IsLinkHandlerRegistered())
+                {
+                    DialogResult answer = MessageBox.Show(dlg,
+                        "Stop handling claude:// links? They then go straight to the default Claude again.",
+                        "ClaudeSwitch", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (answer != DialogResult.Yes) return;
+                    UnregisterLinkHandler();
+                }
+                else
+                {
+                    RegisterLinkHandler();
+                    MessageBox.Show(dlg,
+                        "ClaudeSwitch can now open claude:// links, such as the sign-in of a connector, " +
+                        "and will ask which profile should get them.\n\n" +
+                        "Windows only lets you choose the default yourself. The Default apps page " +
+                        "will open now: set the link type CLAUDE to ClaudeSwitch.",
+                        "ClaudeSwitch", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    OpenDefaultAppsSettings();
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(dlg, ex.Message, "ClaudeSwitch",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            updateLinksText();
+        };
+
         refreshList();
         updateButtons();
         dlg.ShowDialog(owner);
@@ -630,11 +887,37 @@ static class ClaudeSwitch
 
     // ---------- picker window ----------
 
-    static Form BuildMainForm(List<Profile> profiles)
+    // Button grid of the picker. A grid of n columns is GridMargin + n * ColPitch wide.
+    const int GridMargin = 20, GridTop = 50;
+    const int ButtonW = 150, ButtonH = 70, ColPitch = 170, RowPitch = 80;
+    const int DefaultColumns = 3;     // up to three profiles on one row, the fourth wraps
+    const int MinWindowColumns = 2;   // never narrower than two columns: the question must fit
+    const string SettingsKey = @"Software\ClaudeSwitch";
+
+    // Number of columns the user chose by resizing the picker (DefaultColumns until then).
+    static int LoadColumns()
     {
-        Form form = new Form();
-        form.Text = "ClaudeSwitch";
-        form.FormBorderStyle = FormBorderStyle.FixedSingle;
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(SettingsKey))
+        {
+            object value = (key == null) ? null : key.GetValue("Columns");
+            return (value is int && (int)value > 0) ? (int)value : DefaultColumns;
+        }
+    }
+
+    static void SaveColumns(int columns)
+    {
+        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SettingsKey))
+            key.SetValue("Columns", columns, RegistryValueKind.DWord);
+    }
+
+    // With a link, the buttons hand that link to the chosen profile instead of starting it.
+    static Form BuildMainForm(List<Profile> profiles, string link)
+    {
+        PickerForm form = new PickerForm();
+        form.Text = (link == null) ? "ClaudeSwitch" : "ClaudeSwitch — open link";
+        form.TopMost = link != null;   // a link arrives from the browser: come to the front
+        form.FormBorderStyle = FormBorderStyle.Sizable;
+        form.SizeGripStyle = SizeGripStyle.Hide;
         form.MaximizeBox = false;
         form.MinimizeBox = false;
         form.StartPosition = FormStartPosition.CenterScreen;
@@ -647,33 +930,107 @@ static class ClaudeSwitch
         try { form.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
         catch { }
 
-        Action layout = null;
-        layout = delegate
+        Label label = new Label();
+        label.Text = (link == null)
+            ? "Which account do you want to start Claude with?"
+            : "Which account should open this Claude link?";
+        label.ForeColor = ColText;
+        label.Font = new Font("Segoe UI", 10f);
+        label.TextAlign = ContentAlignment.MiddleCenter;
+        form.Controls.Add(label);
+
+        Label footer = new Label();
+        footer.ForeColor = ColDim;
+        footer.Font = new Font("Segoe UI", 8f);
+        footer.TextAlign = ContentAlignment.MiddleLeft;
+        form.Controls.Add(footer);
+
+        LinkLabel settings = new LinkLabel();
+        settings.Text = "settings";
+        settings.LinkColor = ColDim;
+        settings.ActiveLinkColor = ColText;
+        settings.LinkBehavior = LinkBehavior.HoverUnderline;
+        settings.Font = new Font("Segoe UI", 8f);
+        settings.TextAlign = ContentAlignment.MiddleRight;
+        form.Controls.Add(settings);
+
+        List<Button> buttons = new List<Button>();
+        int preferred = LoadColumns();
+
+        // Columns the window is wide: at least MinWindowColumns, at most one per profile,
+        // and never wider than the screen it is on.
+        Func<int, int> clampColumns = delegate(int columns)
+        {
+            int chromeWidth = form.Width - form.ClientSize.Width;
+            int screenMax = (Screen.FromControl(form).WorkingArea.Width - chromeWidth - GridMargin) / ColPitch;
+            int max = Math.Max(MinWindowColumns, Math.Min(profiles.Count, screenMax));
+            return Math.Max(MinWindowColumns, Math.Min(columns, max));
+        };
+
+        Func<int, int> buttonsPerRow = delegate(int columns)
+        {
+            return Math.Max(1, Math.Min(columns, profiles.Count));
+        };
+
+        Func<int, Size> clientSizeFor = delegate(int columns)
+        {
+            int perRow = buttonsPerRow(columns);
+            int rows = (profiles.Count + perRow - 1) / perRow;
+            return new Size(GridMargin + columns * ColPitch, GridTop + rows * RowPitch + 28);
+        };
+
+        // While the user drags a side, the width snaps to the nearest whole column.
+        form.SnapClientSize = delegate(int width)
+        {
+            int columns = (int)Math.Round((width - GridMargin) / (double)ColPitch);
+            return clientSizeFor(clampColumns(columns));
+        };
+
+        Func<int> currentColumns = delegate
+        {
+            return clampColumns((form.ClientSize.Width - GridMargin) / ColPitch);
+        };
+
+        // Places the controls for the current width; the grid is centred, so a lone
+        // button does not hug the left edge of the (two-column minimum) window.
+        Action arrange = delegate
+        {
+            int width = form.ClientSize.Width;
+            int perRow = buttonsPerRow(currentColumns());
+            int rows = (buttons.Count + perRow - 1) / perRow;
+            int left = (width - (perRow * ColPitch - (ColPitch - ButtonW))) / 2;
+            for (int i = 0; i < buttons.Count; i++)
+                buttons[i].SetBounds(left + (i % perRow) * ColPitch, GridTop + (i / perRow) * RowPitch, ButtonW, ButtonH);
+
+            int footerY = GridTop + rows * RowPitch + 4;
+            label.SetBounds(0, 12, width, 24);
+            footer.SetBounds(GridMargin, footerY, width - 2 * GridMargin - 90, 18);
+            settings.SetBounds(width - GridMargin - 90, footerY, 90, 18);
+        };
+
+        Action rebuild = delegate
         {
             form.SuspendLayout();
-            form.Controls.Clear();
-
-            Label label = new Label();
-            label.Text = "Which account do you want to start Claude with?";
-            label.ForeColor = ColText;
-            label.Font = new Font("Segoe UI", 10f);
-            label.TextAlign = ContentAlignment.MiddleCenter;
-            label.SetBounds(0, 12, 360, 24);
-            form.Controls.Add(label);
+            foreach (Button old in buttons)
+            {
+                form.Controls.Remove(old);
+                old.Dispose();
+            }
+            buttons.Clear();
 
             for (int i = 0; i < profiles.Count; i++)
             {
                 Profile p = profiles[i];
                 Button btn = new Button();
                 btn.Text = p.Name;
-                btn.SetBounds(20 + (i % 2) * 170, 50 + (i / 2) * 80, 150, 70);
                 if (i == 0) StyleButton(btn, ColOrange, ColBg, 14f);
                 else StyleButton(btn, ColSlate, ColText, 14f);
                 btn.Click += delegate
                 {
                     try
                     {
-                        StartProfile(p);
+                        if (link == null) StartProfile(p);
+                        else OpenLink(p, link);
                         form.Close();
                     }
                     catch (Exception ex)
@@ -682,39 +1039,37 @@ static class ClaudeSwitch
                             MessageBoxButtons.OK, MessageBoxIcon.Error);
                     }
                 };
+                buttons.Add(btn);
                 form.Controls.Add(btn);
             }
-
-            int rows = (profiles.Count + 1) / 2;
-            int footerY = 50 + rows * 80 + 4;
-
-            Label footer = new Label();
             footer.Text = "★ " + profiles[0].Name + " = your Claude login";
-            footer.ForeColor = ColDim;
-            footer.Font = new Font("Segoe UI", 8f);
-            footer.TextAlign = ContentAlignment.MiddleLeft;
-            footer.SetBounds(20, footerY, 220, 18);
-            form.Controls.Add(footer);
 
-            LinkLabel settings = new LinkLabel();
-            settings.Text = "settings";
-            settings.LinkColor = ColDim;
-            settings.ActiveLinkColor = ColText;
-            settings.LinkBehavior = LinkBehavior.HoverUnderline;
-            settings.Font = new Font("Segoe UI", 8f);
-            settings.TextAlign = ContentAlignment.MiddleRight;
-            settings.SetBounds(250, footerY, 90, 18);
-            settings.Click += delegate
-            {
-                ShowSettings(form, profiles);
-                layout();
-            };
-            form.Controls.Add(settings);
-
-            form.ClientSize = new Size(360, footerY + 24);
+            form.ClientSize = clientSizeFor(clampColumns(preferred));
+            arrange();
             form.ResumeLayout();
         };
-        layout();
+
+        settings.Click += delegate
+        {
+            ShowSettings(form, profiles);
+            rebuild();
+        };
+
+        form.Resize += delegate { arrange(); };
+
+        // Remember a width the user dragged to. Moving the window also ends here, so only
+        // save when the column count actually changed.
+        form.ResizeEnd += delegate
+        {
+            int columns = currentColumns();
+            if (columns != clampColumns(preferred))
+            {
+                preferred = columns;
+                try { SaveColumns(columns); } catch { }
+            }
+        };
+
+        rebuild();
         return form;
     }
 
@@ -723,6 +1078,24 @@ static class ClaudeSwitch
     {
         Application.EnableVisualStyles();
         List<Profile> profiles = LoadProfiles();
+
+        // Keep the link registration pointing at this executable if it was moved.
+        try { if (IsLinkHandlerRegistered()) RegisterLinkHandler(); } catch { }
+
+        // A claude:// link from Windows: ask which profile should open it.
+        string link;
+        try { link = FindLink(args); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "ClaudeSwitch", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.Exit(1);
+            return;
+        }
+        if (link != null)
+        {
+            Application.Run(BuildMainForm(profiles, link));
+            return;
+        }
 
         // Hidden: create the Start menu shortcut without a window (exit code 0 = pinned
         // as well, 2 = shortcut only). Same logic as the settings button.
@@ -766,6 +1139,6 @@ static class ClaudeSwitch
             return;
         }
 
-        Application.Run(BuildMainForm(profiles));
+        Application.Run(BuildMainForm(profiles, null));
     }
 }
