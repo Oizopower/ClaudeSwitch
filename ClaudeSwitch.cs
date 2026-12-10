@@ -636,7 +636,7 @@ static class ClaudeSwitch
         dlg.ShowInTaskbar = false;
         try { dlg.Icon = owner.Icon; } catch { }
 
-        Label head = MakeLabel("The top profile uses your existing Claude login.", 12, 10, 420);
+        Label head = MakeLabel("The top profile uses your existing Claude login. Drag the others to reorder.", 12, 10, 420);
         head.ForeColor = ColDim;
         dlg.Controls.Add(head);
 
@@ -767,6 +767,44 @@ static class ClaudeSwitch
         };
         btnEdit.Click += delegate { editSelected(); };
         lb.DoubleClick += delegate { editSelected(); };
+
+        // Drag to reorder. The default profile stays on top (Make default changes it), so
+        // only rows 1..n move, and only among themselves. The row follows the mouse while
+        // dragging; the new order is saved once the button is released.
+        int dragIndex = -1;
+        bool dragMoved = false;
+        lb.MouseDown += delegate(object s, MouseEventArgs e)
+        {
+            int i = lb.IndexFromPoint(e.Location);
+            dragIndex = (e.Button == MouseButtons.Left && e.Clicks == 1 && i > 0) ? i : -1;
+            dragMoved = false;
+        };
+        lb.MouseMove += delegate(object s, MouseEventArgs e)
+        {
+            if (dragIndex < 0 || (e.Button & MouseButtons.Left) == 0) return;
+            int row = lb.TopIndex + (int)Math.Floor(e.Y / (double)lb.ItemHeight);
+            int target = Math.Max(1, Math.Min(profiles.Count - 1, row));
+            if (target == dragIndex) return;
+            Profile moving = profiles[dragIndex];
+            profiles.RemoveAt(dragIndex);
+            profiles.Insert(target, moving);
+            object item = lb.Items[dragIndex];
+            lb.Items.RemoveAt(dragIndex);
+            lb.Items.Insert(target, item);
+            lb.SelectedIndex = target;
+            dragIndex = target;
+            dragMoved = true;
+            lb.Cursor = Cursors.SizeNS;
+        };
+        EventHandler endDrag = delegate
+        {
+            if (dragMoved) SaveProfiles(profiles);
+            dragIndex = -1;
+            dragMoved = false;
+            lb.Cursor = Cursors.Default;
+        };
+        lb.MouseUp += delegate { endDrag(null, EventArgs.Empty); };
+        lb.MouseCaptureChanged += endDrag;
 
         btnDel.Click += delegate
         {
